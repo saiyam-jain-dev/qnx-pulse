@@ -250,7 +250,25 @@
       font-size: 13px;
       display: none;
     }
-  </style>
+      .topbar, .card { border-radius: 8px; }
+    .kpi-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      background: var(--border);
+      gap: 1px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .kpi-grid .card { border: 0; border-radius: 0; }
+    .kpi-label { font-size: 13px; }
+    .kpi-value, td { font-variant-numeric: tabular-nums; }
+    .btn-sm { min-height: 32px; font-size: 12px; }
+    .finding-title { line-height: 1.5; overflow-wrap: anywhere; }
+    @media (min-width: 640px) { .kpi-grid { grid-template-columns: repeat(3, 1fr); } }
+    @media (min-width: 1024px) { .kpi-grid { grid-template-columns: repeat(6, 1fr); } }
+
+:focus-visible { outline: 3px solid #69caff; outline-offset: 3px; }
+</style>
 </head>
 <body>
   <div class="shell">

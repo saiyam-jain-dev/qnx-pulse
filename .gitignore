@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+target/build/
+.DS_Store
+Thumbs.db
+qnx-pulse-bundle.json

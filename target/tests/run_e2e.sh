@@ -5,9 +5,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 make -C target host-sim test
-PORT=17799
+PORT="${PG_TEST_PORT:-17799}"
 
-./target/build/host/pulseguard_resmgr --port "$PORT" --tick-ms 100 >/tmp/pg_mgr.log 2>&1 &
+./target/build/host/pulseguard_resmgr --port "$PORT" --tick-ms 100 &
 MGR_PID=$!
 cleanup() {
   kill "${WRK_PID:-}" "${MGR_PID:-}" 2>/dev/null || true
@@ -16,9 +16,11 @@ cleanup() {
 trap cleanup EXIT
 
 sleep 0.3
-./target/build/host/worker_sim --port "$PORT" --tcp --duration 6 >/tmp/pg_wrk.log 2>&1 &
+kill -0 "$MGR_PID"
+./target/build/host/worker_sim --port "$PORT" --tcp &
 WRK_PID=$!
 sleep 0.6
 
+kill -0 "$WRK_PID"
 python3 host/tests/e2e_bridge_check.py --port "$PORT"
 python3 host/tests/test_host.py -v

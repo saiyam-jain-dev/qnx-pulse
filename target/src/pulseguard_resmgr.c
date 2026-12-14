@@ -12,8 +12,8 @@
 #include <unistd.h>
 
 #ifdef __QNXNTO__
-#include <sys/dispatch.h>
 #include <sys/iofunc.h>
+#include <sys/dispatch.h>
 #include <sys/neutrino.h>
 #include <sys/resmgr.h>
 #include <sys/siginfo.h>
@@ -77,7 +77,8 @@ static int pg_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb) 
     }
 
     size_t avail = (size_t)(len - offset);
-    size_t nbytes = (msg->i.nbytes < avail) ? msg->i.nbytes : avail;
+    size_t requested = _IO_READ_GET_NBYTES(msg);
+    size_t nbytes = requested < avail ? requested : avail;
     SETIOV(ctp->iov, buf + offset, nbytes);
     MsgReplyv(ctp->rcvid, (int)nbytes, ctp->iov, 1);
     ocb->offset += (off_t)nbytes;
@@ -94,17 +95,23 @@ static int pg_io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     }
 
     char in_buf[512];
-    size_t nbytes = msg->i.nbytes;
+    size_t nbytes = _IO_WRITE_GET_NBYTES(msg);
     if (nbytes >= sizeof(in_buf)) {
-        nbytes = sizeof(in_buf) - 1;
+        return EMSGSIZE;
     }
-    if (resmgr_msgread(ctp, in_buf, nbytes, sizeof(msg->i)) < 0) {
+    ssize_t read_count = resmgr_msgread(ctp, in_buf, nbytes, sizeof(msg->i));
+    if (read_count < 0) {
         return errno;
+    }
+    if ((size_t)read_count != nbytes || memchr(in_buf, '\0', nbytes) != NULL) {
+        return EINVAL;
     }
     in_buf[nbytes] = '\0';
 
     char out_buf[4096];
-    pg_bridge_handle_line(g_qnx_ctx.registry, in_buf, pg_monotonic_ms(), out_buf, sizeof(out_buf));
+    if (pg_bridge_handle_line(g_qnx_ctx.registry, in_buf, pg_monotonic_ms(), out_buf, sizeof(out_buf)) != 0) {
+        return EINVAL;
+    }
 
     _IO_SET_WRITE_NBYTES(ctp, (int)msg->i.nbytes);
     return EOK;
@@ -155,9 +162,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    if (ThreadCtl(_NTO_TCTL_IO, 0) == -1) {
-        perror("ThreadCtl(_NTO_TCTL_IO)");
-    }
+    signal(SIGPIPE, SIG_IGN);
 
     pg_registry_t registry;
     pg_registry_init(&registry, pg_monotonic_ms());
@@ -188,7 +193,15 @@ int main(int argc, char **argv) {
     }
 
     int pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, pg_pulse_tick, &g_qnx_ctx);
+    if (pulse_code == -1) {
+        perror("pulse_attach");
+        return EXIT_FAILURE;
+    }
     int coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+    if (coid == -1) {
+        perror("message_connect");
+        return EXIT_FAILURE;
+    }
     struct sigevent ev;
     SIGEV_PULSE_INIT(&ev, coid, SIGEV_PULSE_PRIO_INHERIT, pulse_code, 0);
 
@@ -202,7 +215,10 @@ int main(int argc, char **argv) {
     itime.it_value.tv_sec = tick_ms / 1000;
     itime.it_value.tv_nsec = (long)(tick_ms % 1000) * 1000000L;
     itime.it_interval = itime.it_value;
-    timer_settime(timer_id, 0, &itime, NULL);
+    if (timer_settime(timer_id, 0, &itime, NULL) == -1) {
+        perror("timer_settime");
+        return EXIT_FAILURE;
+    }
 
     pg_bridge_t bridge;
     if (pg_bridge_start(&bridge, &registry, port) != 0) {
@@ -215,17 +231,28 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     dispatch_context_t *ctp = dispatch_context_alloc(dpp);
+    if (ctp == NULL) {
+        perror("dispatch_context_alloc");
+        return EXIT_FAILURE;
+    }
+    int result = EXIT_SUCCESS;
     while (!g_stop_requested) {
-        ctp = dispatch_block(ctp);
-        if (ctp != NULL) {
-            dispatch_handler(ctp);
+        if (dispatch_block(ctp) == NULL) {
+            if (errno == EINTR) continue;
+            perror("dispatch_block");
+            result = EXIT_FAILURE;
+            break;
         }
+        dispatch_handler(ctp);
     }
 
     pg_bridge_stop(&bridge);
     timer_delete(timer_id);
+    ConnectDetach(coid);
+    dispatch_context_free(ctp);
+    dispatch_destroy(dpp);
     pg_registry_destroy(&registry);
-    return EXIT_SUCCESS;
+    return result;
 }
 
 #else
@@ -237,6 +264,7 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
 
     pg_registry_t registry;
     pg_registry_init(&registry, pg_monotonic_ms());

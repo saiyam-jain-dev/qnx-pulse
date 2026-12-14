@@ -28,24 +28,29 @@ def main() -> int:
     if initial["summary"]["active_workers"] < 4:
         raise AssertionError(f"Expected >= 4 active workers, got {initial}")
 
-    client.inject_fault("nav_planner", "DEADLOCK")
-    deadline = time.monotonic() + 2.5
-    expired = False
-    while time.monotonic() < deadline:
-        snap = client.get_status()
-        nav = next(w for w in snap["workers"] if w["name"] == "nav_planner")
-        if nav["state"] == "EXPIRED":
-            expired = True
-            break
-        time.sleep(0.15)
-    if not expired:
-        raise AssertionError("nav_planner did not transition to EXPIRED")
+    def wait_for(expected: str) -> dict:
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            snapshot = client.get_status()
+            if any(w["name"] == "nav_planner" and w["state"] == expected for w in snapshot["workers"]):
+                return snapshot
+            time.sleep(0.05)
+        raise AssertionError(f"nav_planner did not reach {expected}")
 
-    client.recover_worker("nav_planner")
-    after = client.get_status()
-    nav_after = next(w for w in after["workers"] if w["name"] == "nav_planner")
-    if nav_after["state"] != "HEALTHY" or nav_after["recovery_count"] < 1:
-        raise AssertionError(f"Recovery failed: {nav_after}")
+    for mode in ("STALL", "DEADLOCK", "CPU_STARVE"):
+        before = wait_for("HEALTHY")["summary"]
+        client.inject_fault("nav_planner", mode)
+        try:
+            expired = wait_for("EXPIRED")
+            if expired["summary"]["total_missed_deadlines"] != before["total_missed_deadlines"] + 1:
+                raise AssertionError(f"Miss counter mismatch under {mode}")
+            if not any(e["worker"] == "nav_planner" and e["to"] == "WARN" for e in expired["events"]):
+                raise AssertionError(f"No warning before expiry under {mode}")
+        finally:
+            client.recover_worker("nav_planner")
+        after = wait_for("HEALTHY")
+        if after["summary"]["total_recoveries"] != before["total_recoveries"] + 1:
+            raise AssertionError(f"Recovery counter mismatch under {mode}")
 
     print(
         f"LIVE_E2E_OK beats={after['summary']['total_beats']} "

@@ -146,7 +146,9 @@ void pg_registry_destroy(pg_registry_t *reg) {
 
 int pg_registry_register(pg_registry_t *reg, const char *name, int32_t pid,
                          uint32_t priority, uint64_t timeout_ms, uint64_t now_ms) {
-    if (reg == NULL || name == NULL || name[0] == '\0' || timeout_ms == 0) {
+    if (reg == NULL || name == NULL || name[0] == '\0' || strlen(name) >= PG_NAME_LEN ||
+        strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != strlen(name) ||
+        pid < 0 || priority < 1 || priority > 255 || timeout_ms == 0 || timeout_ms > UINT32_MAX) {
         return -1;
     }
 
@@ -160,9 +162,9 @@ int pg_registry_register(pg_registry_t *reg, const char *name, int32_t pid,
         w->last_beat_ms = now_ms;
         w->injected_fault = PG_FAULT_NONE;
         pg_worker_state_t prev = w->state;
-        w->state = PG_STATE_HEALTHY;
+        w->state = PG_STATE_INIT;
         copy_safe(w->last_note, sizeof(w->last_note), "re-registered");
-        append_event_locked(reg, now_ms, w->name, prev, PG_STATE_HEALTHY, "worker re-registered");
+        append_event_locked(reg, now_ms, w->name, prev, PG_STATE_INIT, "worker re-registered");
         pthread_mutex_unlock(&reg->lock);
         return idx;
     }
@@ -203,7 +205,7 @@ int pg_registry_heartbeat(pg_registry_t *reg, const char *name, uint64_t now_ms,
     }
 
     pg_worker_t *w = &reg->workers[idx];
-    if (w->injected_fault == PG_FAULT_STALL || w->injected_fault == PG_FAULT_DEADLOCK) {
+    if (w->injected_fault != PG_FAULT_NONE) {
         /* While fault-injected, incoming stale heartbeats are suppressed so watchdog expiry can be observed deterministically. */
         pthread_mutex_unlock(&reg->lock);
         return 1;
@@ -333,16 +335,10 @@ int pg_registry_recover_worker(pg_registry_t *reg, const char *name, uint64_t no
     }
 
     pg_worker_t *w = &reg->workers[idx];
-    pg_worker_state_t prev = w->state;
     w->injected_fault = PG_FAULT_NONE;
-    w->state = PG_STATE_HEALTHY;
-    w->last_beat_ms = now_ms;
-    if (prev == PG_STATE_EXPIRED || prev == PG_STATE_RECOVERING) {
-        w->recovery_count++;
-        reg->total_recoveries++;
-    }
-    copy_safe(w->last_note, sizeof(w->last_note), "operator recovery completed");
-    append_event_locked(reg, now_ms, w->name, prev, PG_STATE_HEALTHY, "manual recovery pulse accepted");
+    /* Only a real heartbeat proves recovery. A stopped worker must stay expired. */
+    copy_safe(w->last_note, sizeof(w->last_note), "waiting for heartbeat");
+    append_event_locked(reg, now_ms, w->name, w->state, w->state, "recovery requested");
 
     pthread_mutex_unlock(&reg->lock);
     return 0;
@@ -360,10 +356,6 @@ void pg_registry_reset_counters(pg_registry_t *reg, uint64_t now_ms) {
         reg->workers[i].beat_count = 0;
         reg->workers[i].missed_deadlines = 0;
         reg->workers[i].recovery_count = 0;
-        reg->workers[i].last_beat_ms = now_ms;
-        reg->workers[i].injected_fault = PG_FAULT_NONE;
-        reg->workers[i].state = PG_STATE_HEALTHY;
-        copy_safe(reg->workers[i].last_note, sizeof(reg->workers[i].last_note), "counters reset");
     }
     append_event_locked(reg, now_ms, "system", PG_STATE_HEALTHY, PG_STATE_HEALTHY, "counters reset by operator");
     pthread_mutex_unlock(&reg->lock);

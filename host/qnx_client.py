@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import threading
 import time
@@ -11,6 +12,18 @@ from typing import Any
 
 
 VALID_FAULTS = {"NONE", "STALL", "DEADLOCK", "CPU_STARVE"}
+
+
+def valid_worker(worker: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,31}", worker):
+        raise ValueError("Use 1 to 31 letters, digits, dots, underscores or hyphens for the worker name.")
+    return worker
+
+
+def validate_registration(worker: str, pid: int, priority: int, timeout_ms: int) -> None:
+    valid_worker(worker)
+    if not 0 <= pid <= 2147483647 or not 1 <= priority <= 255 or not 1 <= timeout_ms <= 4294967295:
+        raise ValueError("Check the PID, priority (1 to 255) and positive timeout in milliseconds.")
 
 
 class BridgeError(RuntimeError):
@@ -27,6 +40,8 @@ class TargetBridgeClient:
         self._lock = threading.Lock()
 
     def send_command(self, line: str) -> dict[str, Any]:
+        if any(c in line for c in "\n\r\0"):
+            raise ValueError("Expected one bridge command.")
         payload = (line.strip() + "\n").encode("utf-8")
         with self._lock:
             try:
@@ -39,6 +54,8 @@ class TargetBridgeClient:
                         if not chunk:
                             break
                         chunks.append(chunk)
+                        if len(chunks) > 256:
+                            raise BridgeError("Target response exceeds the frame limit")
                         if b"\n" in chunk:
                             break
             except OSError as exc:
@@ -52,7 +69,9 @@ class TargetBridgeClient:
             data = json.loads(first_line)
         except json.JSONDecodeError as exc:
             raise BridgeError(f"Invalid JSON from target: {exc}") from exc
-        if isinstance(data, dict) and data.get("ok") is False:
+        if not isinstance(data, dict):
+            raise BridgeError("Expected a JSON object from the target")
+        if data.get("ok") is False:
             raise BridgeError(str(data.get("error", "target command failed")))
         return data
 
@@ -67,12 +86,13 @@ class TargetBridgeClient:
         clean_mode = mode.upper().strip()
         if clean_mode not in VALID_FAULTS:
             raise ValueError(f"Unsupported fault mode: {mode}")
-        return self.send_command(f"FAULT {worker} {clean_mode}")
+        return self.send_command(f"FAULT {valid_worker(worker)} {clean_mode}")
 
     def recover_worker(self, worker: str) -> dict[str, Any]:
-        return self.send_command(f"RECOVER {worker}")
+        return self.send_command(f"RECOVER {valid_worker(worker)}")
 
     def register_worker(self, worker: str, pid: int, priority: int, timeout_ms: int) -> dict[str, Any]:
+        validate_registration(worker, pid, priority, timeout_ms)
         return self.send_command(f"REGISTER {worker} {pid} {priority} {timeout_ms}")
 
     def reset_counters(self) -> dict[str, Any]:
@@ -274,23 +294,18 @@ class LocalSandboxEngine:
                 raise KeyError(f"Unknown worker: {worker}")
             prev = w.state
             w.fault = "NONE"
-            w.state = "HEALTHY"
-            w.last_beat_ms = now
-            w.next_beat_ms = now + w.period_ms
-            if prev in {"EXPIRED", "RECOVERING"}:
-                w.recovery_count += 1
-                self.total_recoveries += 1
-            w.note = "operator recovery completed"
-            self._append_event(now, w.name, prev, "HEALTHY", "manual recovery pulse accepted")
+            w.note = "waiting for heartbeat"
+            self._append_event(now, w.name, prev, prev, "recovery requested")
             return {"ok": True, "action": "RECOVER", "worker": worker}
 
     def register_worker(self, worker: str, pid: int, priority: int, timeout_ms: int) -> dict[str, Any]:
-        if not worker.strip() or timeout_ms <= 0:
-            raise ValueError("Worker name and positive timeout_ms are required")
+        validate_registration(worker, pid, priority, timeout_ms)
         now = self._now_ms()
-        clean = worker.strip()[:31]
+        clean = worker
         period = max(250, timeout_ms // 3)
         with self._lock:
+            if len(self.workers) >= 16 and clean not in self.workers:
+                raise ValueError("The watchdog supports up to 16 workers.")
             self.workers[clean] = _SimWorker(
                 name=clean,
                 pid=pid,
@@ -315,10 +330,5 @@ class LocalSandboxEngine:
                 w.beat_count = 0
                 w.missed_deadlines = 0
                 w.recovery_count = 0
-                w.fault = "NONE"
-                w.state = "HEALTHY"
-                w.last_beat_ms = now
-                w.next_beat_ms = now + w.period_ms
-                w.note = "counters reset"
             self._append_event(now, "system", "HEALTHY", "HEALTHY", "counters reset by operator")
             return {"ok": True, "action": "RESET"}

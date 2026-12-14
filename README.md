@@ -1,76 +1,63 @@
 # QNX-Pulse
 
-QNX-Pulse is a `/dev/pulseguard` watchdog resource manager and browser inspector for **QNX Neutrino RTOS 8.0**. I built it for the QNX Global Hackathon (`Developer Tooling & Host Tools`) so you can watch subsystem heartbeats, inject stalls or deadlocks from your laptop, and test recovery without modifying application binaries every time.
+QNX-Pulse helps a QNX 8.0 developer investigate a missed heartbeat. The host inspector shows which worker stopped reporting, which deadlines it missed and what to check on the target. Paste a `pidin` sample to see the threads in the same process. A thread in `REPLY` can point you to the server PID to inspect next.
 
-By Saiyam Jain ([`saiyam-jain-dev`](https://github.com/saiyam-jain-dev)).
+By [Saiyam Jain](https://github.com/saiyam-jain-dev) for the QNX Global Hackathon, Developer Tooling & Host Tools.
 
-## Why I Built It
+## Try an incident in one minute
 
-When debugging multi-process QNX services inside QEMU or on a dev board, finding out *which* worker stalled usually means flipping between `pidin` terminals and guessing whether a process blocked on a reply, got starved of CPU time, or simply hung. Putting the watchdog under `/dev/pulseguard` solves both sides: QNX processes can read status right from `cat /dev/pulseguard`, while the host web inspector connects over TCP so you can trip faults, inspect what went wrong, and force recovery in one click.
+Run the inspector with Python 3.10 or newer. It uses the standard library.
 
-## How It Runs on QNX 8.0
-
-The target binary targets **QNX SDP 8.0** (`x86_64` for QEMU and `aarch64le` for boards like Raspberry Pi 5) using `qcc` and GNU `make`.
-
-In [target/src/pulseguard_resmgr.c](target/src/pulseguard_resmgr.c), the `#ifdef __QNXNTO__` path registers `/dev/pulseguard` in the QNX pathname space using the standard dispatch loop (`resmgr_attach`, read/write/devctl handlers) and schedules periodic sweeps with a `CLOCK_MONOTONIC` timer pulse (`SIGEV_PULSE_INIT` + `timer_create`). When building on Linux or WSL for automated tests, the same core state machine in [target/src/pulseguard_core.c](target/src/pulseguard_core.c) and TCP bridge in [target/src/telemetry_bridge.c](target/src/telemetry_bridge.c) run inside a portable POSIX loop so the protocol and watchdog transitions still get exercised on every CI push.
-
-```text
-QNX 8.0 Target (QEMU x86_64 / RPi 5)               Host Workstation
-+------------------------------------+             +------------------------------------+
-| /dev/pulseguard (pulseguard_resmgr)|<-- TCP ---->| host/server.py (HTTP + SSE UI)     |
-|  - QNX dispatch + timer pulse      |   17700     |  - Live worker window progress     |
-|  - POSIX test fallback on Linux    |             |  - Stall / Deadlock / Recover      |
-+-----------------^------------------+             |  - Root-cause checks + JSON export |
-                  | /dev/pulseguard or TCP         +------------------------------------+
-+-----------------+------------------+
-| Sample workers (worker_sim)        |
-|  nav_planner, lidar_ingest, ...    |
-+------------------------------------+
+```sh
+python host/server.py --mode demo
 ```
 
-See [docs/SDLC_DESIGN.md](docs/SDLC_DESIGN.md) for the design trade-offs, state rules, and concurrency fixes made during testing.
+Open [the inspector](http://127.0.0.1:8765). Click **Deadlock** on `lidar_ingest`. After its 1,200 ms deadline, look for one miss while the other workers keep reporting. Click **Load example** and **Analyze threads**. The synthetic sample shows a thread waiting for PID 6200. **Save analysis** downloads that report with the watchdog snapshot taken at analysis time.
 
-## Quick Start on QNX 8.0 (QEMU x86_64)
+Click **Recover**. The counter moves when the next heartbeat arrives. **Export JSON** downloads the current snapshot separately. Both files stay on your machine.
 
-Load QNX SDP 8.0 and compile the target binaries:
+The built-in demo simulates workers and PIDs. Each fault suppresses heartbeats and tags the test scenario. It does not lock an application or change its scheduling policy. One thread sample cannot diagnose a deadlock.
 
-```bash
+## Use a QNX 8.0 capture
+
+Run `pidin -F '%a %b %J %B'` on the same QNX target during an incident. Paste the output under **QNX 8.0 thread analysis** or save it as `threads.txt` and combine it with a previously exported bundle on the host.
+
+```sh
+python host/pidin.py qnx-pulse-bundle.json threads.txt
+```
+
+The [analyzer](host/pidin.py) joins the process and thread IDs to the registered workers. It preserves the blocked field, recognizes peer PIDs for `SEND` and `REPLY`, and suggests a follow-up check. Several workers can share one process. The report lists them together to avoid assigning blame to a particular thread. Compare repeated captures from the same run because a PID can be reused.
+
+## Run the C service on Linux or WSL
+
+In one shell, run `bash target/tests/run_live_demo.sh` with GCC and GNU Make installed. In another, run `python3 host/server.py --mode live`. The dashboard labels this build `posix-host-sim`. It exercises the same C registry and TCP bridge as the QNX target. The four example workers share one process and report its actual PID. Their priority fields are test inputs.
+
+To keep other demos running, use `PG_PORT=19700 bash target/tests/run_live_demo.sh` with `python3 host/server.py --mode live --target-port 19700 --listen-port 18765`.
+
+The bridge listens on all interfaces and accepts control commands without authentication. Use an isolated test network or QEMU user networking with host forwarding bound to loopback. The HTTP inspector defaults to loopback. No external service or API key is required.
+
+## Native target build
+
+The native source targets QNX SDP 8.0, `qcc` and GNU Make on Linux, with QEMU x86_64 as the reference target. The host workflows above were exercised locally. Native compilation and QEMU execution still need verification with an installed SDP.
+
+```sh
 source ~/qnx800/qnxsdp-env.sh
 make -C target target-qnx ARCH=x86_64
 ```
 
-Use `ARCH=aarch64le` if you are deploying to a Raspberry Pi 5. Copy `target/build/qnx-x86_64/pulseguard_resmgr` and `worker_sim` into QEMU with port `17700` forwarded to your host, then launch them:
+Copy `pulseguard_resmgr` and `worker_sim` from `target/build/qnx-x86_64/` into QEMU. Forward TCP 17700 to the guest. On QNX run the following commands, waiting for the device to appear before starting the worker.
 
 ```sh
 ./pulseguard_resmgr --port 17700 --tick-ms 250 &
-./worker_sim --port 17700 &
+ls -l /dev/pulseguard
+./worker_sim &
 cat /dev/pulseguard
 ```
 
-Start the host inspector on your workstation (Python 3.10+, standard library only):
+On the host, run `python3 host/server.py --mode live --target-host 127.0.0.1 --target-port 17700`. See the [codelab](docs/CODELAB.md) for deployment steps and the expected results. The [resource manager](target/src/pulseguard_resmgr.c) attaches `/dev/pulseguard` and schedules watchdog sweeps with a monotonic timer pulse. The [worker](target/src/worker_sim.c) writes to this device first and falls back to TCP if the open fails.
 
-```bash
-python host/server.py --mode live --target-host 127.0.0.1 --target-port 17700
-```
+## Tests and design
 
-Open `http://127.0.0.1:8765`. If you do not have QEMU booted yet, launch with `--mode demo` to try the UI against the built-in host simulator.
+Run `bash target/tests/run_e2e.sh` on Linux or WSL for the C tests, all three TCP fault scenarios and the Python suite. Set `PG_TEST_PORT` to choose a free test port. Run `python host/tests/test_host.py -v` for just the host tests. [Design notes](docs/SDLC_DESIGN.md) explain the timing and counter rules.
 
-## Watchdog States & Fault Injection
-
-Each worker beats inside its configured `timeout_ms` budget. At 70% of the budget without a heartbeat, its state moves to `WARN`. Once `timeout_ms` runs out, it becomes `EXPIRED` and counts a single missed deadline for that outage window instead of spamming duplicate increments on later sweeps.
-
-Triggering `STALL`, `DEADLOCK`, or `CPU_STARVE` suppresses stale beats inside the daemon so you can observe the full `HEALTHY -> WARN -> EXPIRED` transition on demand and verify `RECOVER <worker>` restores clean operation. On the host, [host/diagnostics.py](host/diagnostics.py) maps each fault state to relevant `pidin` checks.
-
-## Codelab & Tests
-
-I wrote a walkthrough for the **Best Codelab / Tutorial** track in [docs/CODELAB.md](docs/CODELAB.md).
-
-To compile the host simulation binary and run the full C unit + live TCP integration + Python HTTP test suite locally:
-
-```bash
-bash target/tests/run_e2e.sh
-```
-
-## License
-
-MIT ([LICENSE](LICENSE))
+[MIT license](LICENSE)

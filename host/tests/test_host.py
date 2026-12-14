@@ -7,6 +7,7 @@ import sys
 import threading
 import unittest
 import urllib.request
+from unittest.mock import patch
 from pathlib import Path
 
 HOST_DIR = Path(__file__).resolve().parents[1]
@@ -14,8 +15,9 @@ if str(HOST_DIR) not in sys.path:
     sys.path.insert(0, str(HOST_DIR))
 
 from diagnostics import analyze_snapshot, render_cli_preview
-from qnx_client import LocalSandboxEngine
-from server import create_server
+from pidin import analyze_threads
+from qnx_client import BridgeError, LocalSandboxEngine, TargetBridgeClient
+from server import PulseHostState, create_server
 
 
 class HostInspectorTests(unittest.TestCase):
@@ -42,10 +44,58 @@ class HostInspectorTests(unittest.TestCase):
         self.assertIn("EXPIRED", cli)
 
         engine.recover_worker("lidar_ingest")
+        self.assertEqual(engine.get_status()["summary"]["expired_workers"], 1)
+        engine.step(base + 1700)
         snap_recovered = engine.get_status()
         target_worker = next(w for w in snap_recovered["workers"] if w["name"] == "lidar_ingest")
         self.assertEqual(target_worker["state"], "HEALTHY")
         self.assertEqual(target_worker["recovery_count"], 1)
+
+    def test_shared_pid_and_peer_resolution(self) -> None:
+        snap = LocalSandboxEngine().get_status()
+        snap["workers"][1]["pid"] = 4101
+        text = "pid tid STATE Blocked\n4101 1 REPLY 8123\n4101 2 MUTEX 8123-1 #1\n999 2 READY"
+        report = analyze_threads(text, snap)
+        self.assertEqual(report["rows"], 3)
+        self.assertEqual(len(report["threads"]), 2)
+        first, second = report["threads"]
+        self.assertEqual(len(first["workers"]), 2)
+        self.assertEqual(first["check"], "pidin -p 8123 threads")
+        self.assertEqual(second["blocked"], "8123-1 #1")
+        self.assertIsNone(second["peer_pid"])
+        self.assertEqual(report["unmatched_pids"], [4103, 4104])
+
+    def test_invalid_capture(self) -> None:
+        snap = LocalSandboxEngine().get_status()
+        for text in ("", "broken", "1 1 READY\n1 1 REPLY 2", "x" * 65537):
+            with self.assertRaises(ValueError):
+                analyze_threads(text, snap)
+
+    def test_offline_bridge_and_failed_switch(self) -> None:
+        state = PulseHostState("127.0.0.1", 12345, start_mode="live")
+        with patch.object(TargetBridgeClient, "ping", return_value=False):
+            with self.assertRaises(BridgeError):
+                state.set_mode("live", "localhost", 9876)
+        with patch.object(TargetBridgeClient, "get_status", side_effect=BridgeError("offline")):
+            payload = state.get_payload()
+            self.assertEqual(payload["diagnostics"]["overall_status"], "disconnected")
+            self.assertEqual(payload["target"]["port"], 12345)
+        state.close()
+
+    def test_invalid_registration(self) -> None:
+        for engine in (LocalSandboxEngine(), TargetBridgeClient()):
+            for name in ("bad\nRESET", "x" * 32, "a'b"):
+                with self.assertRaises(ValueError):
+                    engine.register_worker(name, 2, 10, 300)
+
+    def test_reset_preserves_expired_worker(self) -> None:
+        engine = LocalSandboxEngine()
+        engine.inject_fault("nav_planner", "CPU_STARVE")
+        engine.step(engine._now_ms() + 1700)
+        engine.reset_counters()
+        worker = engine.get_status()["workers"][0]
+        self.assertEqual((worker["state"], worker["fault"]), ("EXPIRED", "CPU_STARVE"))
+        self.assertEqual(worker["missed_deadlines"], 0)
 
     def test_http_server_endpoints(self) -> None:
         server, state = create_server(listen_host="127.0.0.1", listen_port=0, mode="demo")
@@ -78,6 +128,15 @@ class HostInspectorTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/export", timeout=2) as resp:
                 cd = resp.headers.get("Content-Disposition", "")
                 self.assertIn("qnx-pulse-bundle.json", cd)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/pidin",
+                data=json.dumps({"capture": "6120 1 SEND 456", "example": True}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                analysis = json.load(resp)["pidin"]
+                self.assertEqual(analysis["source"], "synthetic example")
+                self.assertEqual(analysis["threads"][0]["peer_pid"], 456)
         finally:
             state.close()
             server.shutdown()

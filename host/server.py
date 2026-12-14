@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from diagnostics import analyze_snapshot, render_cli_preview
+from pidin import analyze_threads
 from qnx_client import BridgeError, LocalSandboxEngine, TargetBridgeClient
 
 
@@ -30,7 +31,6 @@ class PulseHostState:
         self.target_port = target_port
         self.client = TargetBridgeClient(target_host, target_port, timeout=1.5)
         self.sandbox = LocalSandboxEngine()
-        self.last_error: str | None = None
 
         if start_mode == "demo":
             self.mode = "demo"
@@ -53,22 +53,20 @@ class PulseHostState:
         if clean_mode not in {"live", "demo"}:
             raise ValueError("mode must be 'live' or 'demo'")
         with self.lock:
-            if target_host:
-                self.target_host = target_host.strip()
-            if target_port is not None:
-                self.target_port = int(target_port)
-            self.client = TargetBridgeClient(self.target_host, self.target_port, timeout=1.5)
+            host = str(target_host).strip() if target_host is not None else self.target_host
+            port = int(target_port) if target_port is not None else self.target_port
+            if not host or not 1 <= port <= 65535:
+                raise ValueError("Enter a host and a TCP port between 1 and 65535.")
+            candidate = TargetBridgeClient(host, port, timeout=1.5)
 
             if clean_mode == "live":
-                if not self.client.ping():
-                    raise BridgeError(f"Target {self.target_host}:{self.target_port} did not respond to PING")
+                if not candidate.ping():
+                    raise BridgeError(f"Target {host}:{port} did not respond to PING")
                 self.sandbox.stop()
-                self.mode = "live"
-                self.last_error = None
             else:
                 self.sandbox.start()
-                self.mode = "demo"
-                self.last_error = None
+            self.target_host, self.target_port = host, port
+            self.client, self.mode = candidate, clean_mode
 
             return {
                 "ok": True,
@@ -84,14 +82,12 @@ class PulseHostState:
             host = self.target_host
             port = self.target_port
 
+        error = None
         if mode == "live":
             try:
                 snapshot = client.get_status()
-                with self.lock:
-                    self.last_error = None
             except BridgeError as exc:
-                with self.lock:
-                    self.last_error = str(exc)
+                error = str(exc)
                 snapshot = {
                     "type": "snapshot",
                     "platform": "disconnected",
@@ -115,7 +111,7 @@ class PulseHostState:
         cli_preview = render_cli_preview(snapshot)
         return {
             "mode": mode,
-            "target": {"host": host, "port": port, "error": self.last_error},
+            "target": {"host": host, "port": port, "error": error},
             "snapshot": snapshot,
             "diagnostics": diagnostics,
             "cli_preview": cli_preview,
@@ -229,6 +225,9 @@ def make_handler(state: PulseHostState) -> type[BaseHTTPRequestHandler]:
 
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 262144:
+                self.close_connection = True
+                raise ValueError("Request body exceeds 256 KiB.")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             if not raw.strip():
                 return {}
@@ -251,11 +250,13 @@ def make_handler(state: PulseHostState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/health":
                 payload = state.get_payload()
+                connected = payload["target"]["error"] is None
                 self._send_json(
-                    HTTPStatus.OK,
+                    HTTPStatus.OK if connected else HTTPStatus.SERVICE_UNAVAILABLE,
                     {
-                        "ok": True,
+                        "ok": connected,
                         "mode": payload["mode"],
+                        "platform": payload["snapshot"]["platform"],
                         "target": payload["target"],
                     },
                 )
@@ -280,7 +281,8 @@ def make_handler(state: PulseHostState) -> type[BaseHTTPRequestHandler]:
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.end_headers()
                 try:
                     for _ in range(300):
@@ -297,25 +299,45 @@ def make_handler(state: PulseHostState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if self.headers.get_content_type() != "application/json":
+                self.close_connection = True
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Expected application/json"})
+                return
             try:
                 body = self._read_json_body()
             except (json.JSONDecodeError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
+            if path == "/api/pidin":
+                try:
+                    bundle = state.get_payload()
+                    if bundle["target"]["error"]:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Reconnect the bridge first."})
+                        return
+                    report = analyze_threads(body.get("capture", ""), bundle["snapshot"])
+                    report["source"] = "synthetic example" if body.get("example") is True else "pasted capture"
+                    bundle["pidin"] = report
+                    self._send_json(HTTPStatus.OK, bundle)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path == "/api/command":
                 try:
                     result = state.run_command(body)
                     self._send_json(HTTPStatus.OK, result)
-                except (ValueError, KeyError) as exc:
+                except (ValueError, KeyError, TypeError, OverflowError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 except BridgeError as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
                 return
 
             if path == "/api/analyze-ai":
-                api_key = str(body.get("api_key", "")).strip() or os.environ.get("PULSE_LLM_API_KEY", "").strip()
-                api_url = str(body.get("api_url", "")).strip()
+                supplied_key = str(body.get("api_key", "")).strip()
+                api_key = supplied_key or os.environ.get("PULSE_LLM_API_KEY", "").strip()
+                api_url = (str(body.get("api_url", "")).strip() if supplied_key
+                           else os.environ.get("PULSE_LLM_API_URL", "").strip())
                 model = str(body.get("model", "")).strip()
                 if not api_key:
                     payload = state.get_payload()

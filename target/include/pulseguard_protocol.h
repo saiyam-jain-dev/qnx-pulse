@@ -70,7 +70,7 @@ typedef struct {
 
 #ifdef __QNXNTO__
 #include <devctl.h>
-#define PG_DCMD_BASE            0x400
+#define PG_DCMD_BASE            0x40
 #define DCMD_PULSEGUARD_STATUS  __DIOF(_DCMD_MISC, PG_DCMD_BASE + 1, pg_summary_t)
 #define DCMD_PULSEGUARD_RESET   __DION(_DCMD_MISC, PG_DCMD_BASE + 2)
 #endif

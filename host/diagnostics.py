@@ -11,6 +11,21 @@ def analyze_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     summary = snapshot.get("summary", {})
     findings: list[dict[str, Any]] = []
 
+    if not workers:
+        disconnected = snapshot.get("platform") == "disconnected"
+        return {
+            "overall_status": "disconnected" if disconnected else "waiting",
+            "finding_count": 1,
+            "findings": [{
+                "worker": "system",
+                "severity": "critical" if disconnected else "warning",
+                "classification": "BRIDGE_OFFLINE" if disconnected else "NO_WORKERS",
+                "summary": ("Check the bridge address and port forwarding." if disconnected
+                            else "Waiting for a worker to register with the watchdog."),
+                "qnx_checks": ["cat /dev/pulseguard"],
+            }],
+        }
+
     for w in workers:
         name = str(w.get("name", "unknown"))
         state = str(w.get("state", "UNKNOWN"))
@@ -30,7 +45,7 @@ def analyze_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                     "summary": f"{name} (PID {pid}, priority {prio}) missed its {timeout_ms} ms deadline under DEADLOCK injection.",
                     "qnx_checks": [
                         f"pidin -p {pid} threads",
-                        "pidin -F '%a %b %N %h %p' | grep REPLY",
+                        "pidin -F '%a %b %J %B'",
                         f"echo 'RECOVER {name}' > /dev/pulseguard",
                     ],
                 }
@@ -44,8 +59,7 @@ def analyze_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                     "summary": f"{name} (priority {prio}) missed its deadline under CPU_STARVE. Inspect higher-priority SCHED_FIFO loops.",
                     "qnx_checks": [
                         "pidin sched",
-                        f"pidin -p {pid} -f abnhp",
-                        "Verify Adaptive Partitioning System (APS) budget if enabled",
+                        f"pidin -p {pid} threads",
                     ],
                 }
             )
@@ -58,8 +72,8 @@ def analyze_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                     "summary": f"{name} exceeded {timeout_ms} ms without a heartbeat ({ratio}x window).",
                     "qnx_checks": [
                         "cat /dev/pulseguard",
-                        f"pidin -p {pid} mem",
-                        f"Check MsgSend / pulse timer loop in {name}",
+                        f"pidin -p {pid} memory",
+                        f"pidin -p {pid} timers",
                     ],
                 }
             )
@@ -72,10 +86,20 @@ def analyze_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                     "summary": f"{name} is at {ratio}x of its {timeout_ms} ms watchdog window.",
                     "qnx_checks": [
                         f"pidin -p {pid} threads",
-                        "Inspect blocking I/O or mutex contention before timeout expires",
+                        f"pidin -p {pid} timers",
                     ],
                 }
             )
+
+        elif state in {"INIT", "RECOVERING"} or fault != "NONE":
+            findings.append({
+                "worker": name,
+                "severity": "warning",
+                "classification": "WAITING_FOR_BEAT" if fault == "NONE" else "FAULT_ACTIVE",
+                "summary": (f"{name} is waiting for a heartbeat." if fault == "NONE"
+                            else f"{name} is suppressing heartbeats for the {fault} test."),
+                "qnx_checks": [f"pidin -p {pid} threads"],
+            })
 
     overall_status = "healthy"
     if any(f["severity"] == "critical" for f in findings):

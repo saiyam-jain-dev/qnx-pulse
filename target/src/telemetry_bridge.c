@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,12 +27,25 @@ int pg_bridge_handle_line(pg_registry_t *reg, const char *line, uint64_t now_ms,
     }
 
     char cmd_buf[512];
+    if (strlen(line) >= sizeof(cmd_buf)) {
+        snprintf(out_buf, out_size, "{\"ok\":false,\"error\":\"command too long\"}\n");
+        return -1;
+    }
     snprintf(cmd_buf, sizeof(cmd_buf), "%s", line);
     trim_crlf(cmd_buf);
 
-    if (cmd_buf[0] == '\0') {
-        snprintf(out_buf, out_size, "{\"ok\":false,\"error\":\"empty command\"}\n");
-        return 0;
+    if (cmd_buf[0] == '\0' || strpbrk(cmd_buf, "\n\r")) {
+        snprintf(out_buf, out_size, "{\"ok\":false,\"error\":\"expected one command\"}\n");
+        return -1;
+    }
+    const char *name_start = strchr(cmd_buf, ' ');
+    if (name_start != NULL) {
+        name_start++;
+        name_start += strspn(name_start, " \t");
+        if (strcspn(name_start, " \t") >= PG_NAME_LEN) {
+            snprintf(out_buf, out_size, "{\"ok\":false,\"error\":\"worker name too long\"}\n");
+            return -1;
+        }
     }
 
     if (strcmp(cmd_buf, "PING") == 0) {
@@ -52,15 +66,23 @@ int pg_bridge_handle_line(pg_registry_t *reg, const char *line, uint64_t now_ms,
 
     if (strncmp(cmd_buf, "REGISTER ", 9) == 0) {
         char name[PG_NAME_LEN];
-        int pid = 0;
-        unsigned int prio = 10;
-        unsigned long long timeout_ms = 2000;
-        int parsed = sscanf(cmd_buf + 9, "%31s %d %u %llu", name, &pid, &prio, &timeout_ms);
-        if (parsed < 1) {
+        unsigned long long fields[] = {0, 10, 2000};
+        size_t name_len = strcspn(name_start, " \t");
+        memcpy(name, name_start, name_len);
+        name[name_len] = '\0';
+        const char *cursor = name_start + name_len;
+        for (int i = 0; i < 3 && *cursor; i++) {
+            cursor += strspn(cursor, " \t");
+            size_t digits = strspn(cursor, "0123456789");
+            if (digits == 0 || digits > 10 || (cursor[digits] && !strchr(" \t", cursor[digits]))) break;
+            fields[i] = strtoull(cursor, NULL, 10);
+            cursor += digits;
+        }
+        if (!*name || *cursor || fields[0] > INT32_MAX || fields[1] > 255 || fields[2] > UINT32_MAX) {
             snprintf(out_buf, out_size, "{\"ok\":false,\"error\":\"usage: REGISTER <name> [pid] [prio] [timeout_ms]\"}\n");
             return -1;
         }
-        if (pg_registry_register(reg, name, (int32_t)pid, (uint32_t)prio, (uint64_t)timeout_ms, now_ms) < 0) {
+        if (pg_registry_register(reg, name, (int32_t)fields[0], (uint32_t)fields[1], fields[2], now_ms) < 0) {
             snprintf(out_buf, out_size, "{\"ok\":false,\"error\":\"registry full or invalid args\"}\n");
             return -1;
         }
@@ -134,7 +156,7 @@ int pg_bridge_handle_line(pg_registry_t *reg, const char *line, uint64_t now_ms,
 
 #define PG_MAX_BRIDGE_CLIENTS 32
 
-typedef struct {
+typedef struct pg_client_slot {
     int fd;
     char in_buf[1024];
     size_t used;
@@ -144,7 +166,7 @@ static int process_client_read(pg_registry_t *reg, pg_client_slot_t *slot) {
     char out_buf[16384];
     ssize_t n = recv(slot->fd, slot->in_buf + slot->used,
                      sizeof(slot->in_buf) - 1 - slot->used, 0);
-    if (n <= 0) {
+    if (n <= 0 || memchr(slot->in_buf + slot->used, '\0', (size_t)n)) {
         return -1;
     }
     slot->used += (size_t)n;
@@ -173,14 +195,14 @@ static int process_client_read(pg_registry_t *reg, pg_client_slot_t *slot) {
     }
     slot->used = rem;
     if (slot->used >= sizeof(slot->in_buf) - 1) {
-        slot->used = 0;
+        return -1;
     }
     return 0;
 }
 
 static void *bridge_thread_fn(void *arg) {
     pg_bridge_t *bridge = (pg_bridge_t *)arg;
-    pg_client_slot_t clients[PG_MAX_BRIDGE_CLIENTS];
+    pg_client_slot_t *clients = bridge->clients;
     for (int i = 0; i < PG_MAX_BRIDGE_CLIENTS; i++) {
         clients[i].fd = -1;
         clients[i].used = 0;
@@ -215,6 +237,11 @@ static void *bridge_thread_fn(void *arg) {
             socklen_t peer_len = sizeof(peer);
             int client_fd = accept(bridge->listen_fd, (struct sockaddr *)&peer, &peer_len);
             if (client_fd >= 0) {
+                /* A slow inspector must never block all heartbeat senders. */
+                if (client_fd >= FD_SETSIZE || fcntl(client_fd, F_SETFL, O_NONBLOCK) == -1) {
+                    close(client_fd);
+                    continue;
+                }
                 int placed = 0;
                 for (int i = 0; i < PG_MAX_BRIDGE_CLIENTS; i++) {
                     if (clients[i].fd < 0) {
@@ -276,15 +303,22 @@ int pg_bridge_start(pg_bridge_t *bridge, pg_registry_t *reg, uint16_t port) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 16) < 0) {
+    if (fd >= FD_SETSIZE || listen(fd, 16) < 0) {
         close(fd);
         return -1;
     }
 
+    bridge->clients = calloc(PG_MAX_BRIDGE_CLIENTS, sizeof(pg_client_slot_t));
+    if (bridge->clients == NULL) {
+        close(fd);
+        return -1;
+    }
     bridge->listen_fd = fd;
-    bridge->running = 1;
+    atomic_init(&bridge->running, 1);
     if (pthread_create(&bridge->thread, NULL, bridge_thread_fn, bridge) != 0) {
         bridge->running = 0;
+        free(bridge->clients);
+        bridge->clients = NULL;
         close(fd);
         bridge->listen_fd = -1;
         return -1;
@@ -299,6 +333,8 @@ void pg_bridge_stop(pg_bridge_t *bridge) {
     if (bridge->running) {
         bridge->running = 0;
         pthread_join(bridge->thread, NULL);
+        free(bridge->clients);
+        bridge->clients = NULL;
     }
     if (bridge->listen_fd >= 0) {
         close(bridge->listen_fd);

@@ -13,7 +13,7 @@
       --text: #e6edf3;
       --muted: #8b9bb0;
       --accent: #2f81f7;
-      --ok: #2ea043;
+      --ok: #51ca7c;
       --warn: #d29922;
       --bad: #f85149;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -40,10 +40,11 @@
       line-height: 1.45;
     }
     .shell {
-      max-width: 1240px;
+      max-width: 1380px;
       margin: 0 auto;
       padding: 20px;
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: 16px;
     }
     .topbar {
@@ -103,6 +104,7 @@
       gap: 12px;
     }
     .card {
+      min-width: 0;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -112,11 +114,39 @@
     .kpi-value { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
     .two-col {
       display: grid;
-      grid-template-columns: 1.65fr 1fr;
+      grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
       gap: 16px;
     }
-    @media (max-width: 920px) {
-      .two-col { grid-template-columns: 1fr; }
+    @media (max-width: 1080px) {
+      .two-col { grid-template-columns: minmax(0, 1fr); }
+    }
+    .finding, .ev-row, .brand { overflow-wrap: anywhere; }
+    .brand, input { min-width: 0; }
+    .form-inline input[type=number] { width: 94px; }
+    textarea { width: 100%; resize: vertical; border: 1px solid var(--border); color: var(--text);
+      background: var(--surface-alt); padding: 10px; font: 13px/1.5 var(--mono); border-radius: 8px; }
+    #thread-results { margin-top: 10px; }
+    #thread-results .finding { margin-bottom: 6px; }
+    #thread-results code { color: var(--ok); }
+    #thread-results p { margin: 5px 0; }
+    #capture-source { font-size: 12px; color: var(--warn); }
+    #pidin-form .muted { margin: 0 0 8px; }
+    #pidin-form code { color: var(--text); }
+    h2 { flex-wrap: wrap; gap: 8px; }
+    @media (max-width: 680px) {
+      .shell { padding: 10px; gap: 10px; }
+      .kpi-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+      .card { padding: 10px; }
+      .kpi-value { font-size: 20px; }
+      table, tbody, tr, td { display: block; }
+      thead { display: none; }
+      tr { display: grid; grid-template-columns: minmax(0,1fr) auto; padding: 8px 0; border-bottom: 1px solid var(--border); }
+      td { padding: 4px; border: 0; overflow-wrap: anywhere; }
+      td:nth-child(3) { grid-column: 2; grid-row: 1; }
+      td:nth-child(4), td:last-child { grid-column: 1 / -1; }
+      td:nth-child(5) { grid-row: 2; grid-column: 2; }
+      td:nth-child(5)::before { content: "Beats / miss "; font-size: 11px; }
+      .btn-row .btn-sm { min-height: 34px; }
     }
     h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
     table {
@@ -235,7 +265,7 @@
       <div class="controls">
         <select id="mode-select" aria-label="Telemetry Source Mode">
           <option value="demo">Host Demo Harness</option>
-          <option value="live">Live QNX Target (TCP)</option>
+          <option value="live">TCP bridge</option>
         </select>
         <input id="target-host" value="127.0.0.1" size="13" aria-label="Target IP or Host" />
         <input id="target-port" value="17700" size="6" aria-label="Target TCP Port" />
@@ -246,7 +276,8 @@
       </div>
     </header>
 
-    <div id="error-banner" class="banner"></div>
+    <div id="error-banner" class="banner" role="alert"></div>
+    <div id="bridge-banner" class="banner" role="alert"></div>
 
     <section class="kpi-grid">
       <div class="card"><div class="kpi-label">Active Workers</div><div class="kpi-value" id="kpi-workers">0</div></div>
@@ -280,17 +311,17 @@
         </div>
 
         <form id="register-form" class="form-inline">
-          <input id="new-name" placeholder="new_worker" required size="14" />
-          <input id="new-pid" type="number" value="5100" size="6" title="PID" />
+          <input id="new-name" placeholder="new_worker" aria-label="Worker name" required size="14" maxlength="31" pattern="[a-zA-Z0-9_.\-]+" />
+          <input id="new-pid" type="number" value="5100" min="1" max="2147483647" size="6" title="PID" />
           <input id="new-prio" type="number" value="20" min="1" max="255" size="4" title="QNX Priority" />
-          <input id="new-timeout" type="number" value="1800" min="250" step="100" size="6" title="Timeout ms" />
+          <input id="new-timeout" type="number" value="1800" min="250" step="50" size="6" title="Timeout ms" />
           <button type="submit">Register Worker</button>
         </form>
       </div>
 
       <div class="card">
         <h2>
-          <span>Deterministic Root-Cause Advisor</span>
+          <span>Watchdog findings</span>
           <span class="badge INIT" id="advisor-status">OK</span>
         </h2>
         <div id="findings-list"></div>
@@ -299,18 +330,105 @@
 
     <section class="two-col">
       <div class="card">
-        <h2><span>QNX Device Read Preview (cat /dev/pulseguard)</span></h2>
-        <pre class="cli" id="cli-preview">Waiting for snapshot...</pre>
+        <h2><span>QNX 8.0 thread analysis</span><span id="capture-source"></span></h2>
+        <form id="pidin-form">
+          <p class="muted">Run <code>pidin -F '%a %b %J %B'</code> on the target. Paste a single sample to match threads to workers by PID.</p>
+          <textarea rows="3" required maxlength="65536" id="pidin-capture" aria-label="QNX pidin capture" placeholder="pid   tid   STATE   Blocked"></textarea>
+          <div class="form-inline">
+            <button type="button" id="load-example">Load example</button>
+            <button class="primary" type="submit">Analyze threads</button>
+            <button type="button" id="save-report" hidden>Save analysis</button>
+          </div>
+        </form>
+        <div id="thread-results" aria-live="polite"></div>
       </div>
       <div class="card">
         <h2><span>State Transition Log</span></h2>
         <div class="events-list" id="events-list"></div>
       </div>
     </section>
+    <section class="card">
+      <h2><span>Device preview</span><code class="muted">cat /dev/pulseguard</code></h2>
+      <pre class="cli" id="cli-preview">Waiting for snapshot...</pre>
+    </section>
   </div>
 
   <script>
-    const state = { payload: null };
+    const state = { payload: null, report: null, example: false };
+    const capture = document.getElementById("pidin-capture");
+    const results = document.getElementById("thread-results");
+    const saveReport = document.getElementById("save-report");
+    const sourceLabel = document.getElementById("capture-source");
+
+    function clearReport(example) {
+      state.report = null;
+      state.example = example;
+      results.replaceChildren();
+      saveReport.hidden = true;
+      sourceLabel.textContent = example ? "Synthetic example" : "";
+    }
+
+    capture.addEventListener("input", () => clearReport(false));
+    document.getElementById("load-example").addEventListener("click", () => {
+      clearReport(true);
+      const workers = state.payload?.snapshot.workers || [];
+      const worker = workers.find(w => w.state === "EXPIRED") || workers[0];
+      const pid = worker?.pid || 4102;
+      const peer = pid === 6200 ? 6201 : 6200;
+      capture.value = "pid    tid    STATE    Blocked\n" + pid + "     1      REPLY    " + peer + "\n" + peer + "     2      READY";
+    });
+
+    document.getElementById("pidin-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      clearReport(state.example);
+      const sample = capture.value;
+      try {
+        const res = await fetch("/api/pidin", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ capture: sample, example: state.example }),
+        });
+        const bundle = await res.json();
+        if (capture.value !== sample) return;
+        if (!res.ok) throw new Error(bundle.error || "Analysis failed.");
+        state.report = bundle;
+        const report = bundle.pidin;
+        saveReport.hidden = false;
+        sourceLabel.textContent = report.source + " | " + report.platform + " | +" + report.uptime_ms + " ms";
+        const summary = document.createElement("p");
+        summary.className = "muted";
+        summary.textContent = report.threads.length + " of " + report.rows +
+          " thread rows matched by PID. One sample cannot confirm a deadlock.";
+        results.append(summary);
+        if (!report.threads.length) results.append("No matching PID. Check the target and capture time.");
+        for (const t of report.threads) {
+          const row = document.createElement("div");
+          row.className = "finding";
+          const label = document.createElement("strong");
+          label.className = "finding-title";
+          label.textContent = "PID " + t.pid + " / TID " + t.tid + "   " + t.state +
+            (t.peer_pid ? "   |   Server PID " + t.peer_pid : t.blocked ? "   |   " + t.blocked : "");
+          const workers = document.createElement("p");
+          workers.textContent = t.workers.map(w => w.name + " (" + w.state + ")").join(", ");
+          const note = document.createElement("p");
+          note.textContent = t.hint;
+          const check = document.createElement("code");
+          check.textContent = "$ " + t.check;
+          row.append(label, workers, note, check);
+          results.append(row);
+        }
+      } catch (err) {
+        results.textContent = err.message;
+      }
+    });
+
+    saveReport.addEventListener("click", () => {
+      if (!state.report) return;
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(state.report, null, 2)], { type: "application/json" }));
+      link.download = "qnx-pulse-analysis.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    });
 
     async function sendCommand(body) {
       const banner = document.getElementById("error-banner");
@@ -326,7 +444,9 @@
           banner.style.display = "block";
         } else {
           banner.style.display = "none";
+          if (body.action === "SET_MODE") clearReport(state.example);
           await fetchSnapshot();
+          return true;
         }
       } catch (err) {
         banner.textContent = String(err);
@@ -343,22 +463,29 @@
     }
 
     function renderPayload(payload) {
+      if (!state.payload) {
+        document.getElementById("mode-select").value = payload.mode;
+        document.getElementById("target-host").value = payload.target.host;
+        document.getElementById("target-port").value = payload.target.port;
+      }
       state.payload = payload;
       const snap = payload.snapshot || {};
       const sum = snap.summary || {};
       const diag = payload.diagnostics || {};
 
-      document.getElementById("mode-select").value = payload.mode || "demo";
       document.getElementById("platform-pill").textContent = "platform: " + (snap.platform || "unknown");
       document.getElementById("target-subtitle").textContent =
-        payload.mode === "live"
-          ? `Connected to live target tcp://${payload.target.host}:${payload.target.port} (${snap.device || "/dev/pulseguard"})`
-          : "Running in offline Host Demo Harness (switch to Live QNX Target when QEMU or hardware is connected)";
+        payload.target.error ? "Disconnected from " + payload.target.host + ":" + payload.target.port
+          : snap.platform === "host-demo-harness" ? "Offline demo | Simulated workers and process IDs"
+          : (snap.platform === "posix-host-sim" ? "POSIX host simulation" : snap.platform)
+            + " | tcp://" + payload.target.host + ":" + payload.target.port;
 
       const dot = document.getElementById("health-dot");
-      dot.className = "dot" + (diag.overall_status === "degraded" ? " bad" : diag.overall_status === "warning" ? " warn" : "");
+      const bad = ["degraded", "disconnected"].includes(diag.overall_status);
+      const warning = ["warning", "waiting"].includes(diag.overall_status);
+      dot.className = "dot" + (bad ? " bad" : warning ? " warn" : "");
 
-      const banner = document.getElementById("error-banner");
+      const banner = document.getElementById("bridge-banner");
       if (payload.target && payload.target.error && payload.mode === "live") {
         banner.textContent = "Target bridge unreachable: " + payload.target.error;
         banner.style.display = "block";
@@ -379,19 +506,19 @@
         return `
           <tr>
             <td><strong>${escapeHtml(w.name)}</strong><div class="muted">${escapeHtml(w.note || "")}</div></td>
-            <td><code>${w.pid} / P${w.priority}</code></td>
+            <td><code>${escapeHtml(w.pid)} / P${escapeHtml(w.priority)}</code></td>
             <td><span class="badge ${escapeHtml(w.state)}">${escapeHtml(w.state)}</span></td>
             <td>
               <div class="bar-track"><div class="bar-fill ${escapeHtml(w.state)}" style="width:${pct}%"></div></div>
-              <div class="muted">${w.age_ms} / ${w.timeout_ms} ms (${escapeHtml(w.fault)})</div>
+              <div class="muted">${escapeHtml(w.age_ms)} / ${escapeHtml(w.timeout_ms)} ms (${escapeHtml(w.fault)})</div>
             </td>
-            <td><code>${w.beat_count} / ${w.missed_deadlines}</code></td>
+            <td><code>${escapeHtml(w.beat_count)} / ${escapeHtml(w.missed_deadlines)}</code></td>
             <td>
-              <div class="btn-row">
-                <button class="btn-sm danger" onclick="injectFault('${escapeHtml(w.name)}', 'STALL')">Stall</button>
-                <button class="btn-sm danger" onclick="injectFault('${escapeHtml(w.name)}', 'DEADLOCK')">Deadlock</button>
-                <button class="btn-sm danger" onclick="injectFault('${escapeHtml(w.name)}', 'CPU_STARVE')">Starve</button>
-                <button class="btn-sm ok" onclick="recoverWorker('${escapeHtml(w.name)}')">Recover</button>
+              <div class="btn-row" data-worker="${escapeHtml(w.name)}">
+                <button class="btn-sm danger" data-action="STALL">Stall</button>
+                <button class="btn-sm danger" data-action="DEADLOCK">Deadlock</button>
+                <button class="btn-sm danger" data-action="CPU_STARVE">Starve</button>
+                <button class="btn-sm ok" data-action="RECOVER">Recover</button>
               </div>
             </td>
           </tr>
@@ -400,7 +527,7 @@
 
       const advBadge = document.getElementById("advisor-status");
       advBadge.textContent = String(diag.overall_status || "ok").toUpperCase();
-      advBadge.className = "badge " + (diag.overall_status === "degraded" ? "EXPIRED" : diag.overall_status === "warning" ? "WARN" : "HEALTHY");
+      advBadge.className = "badge " + (bad ? "EXPIRED" : warning ? "WARN" : "HEALTHY");
 
       const findingsEl = document.getElementById("findings-list");
       findingsEl.innerHTML = (diag.findings || []).map((f) => `
@@ -417,13 +544,18 @@
       const evs = (snap.events || []).slice().reverse();
       eventsEl.innerHTML = evs.map((ev) => `
         <div class="ev-row">
-          #${ev.seq} [+${ev.ts_ms}ms] ${escapeHtml(ev.worker)}: ${escapeHtml(ev.from)} -> ${escapeHtml(ev.to)} (${escapeHtml(ev.detail)})
+          #${escapeHtml(ev.seq)} [+${escapeHtml(ev.ts_ms)}ms] ${escapeHtml(ev.worker)}: ${escapeHtml(ev.from)} -> ${escapeHtml(ev.to)} (${escapeHtml(ev.detail)})
         </div>
       `).join("");
     }
 
-    window.injectFault = (worker, fault) => sendCommand({ action: "FAULT", worker, fault });
-    window.recoverWorker = (worker) => sendCommand({ action: "RECOVER", worker });
+    document.getElementById("workers-body").addEventListener("click", ev => {
+      const button = ev.target.closest("button[data-action]");
+      if (!button) return;
+      const worker = button.closest("[data-worker]").dataset.worker;
+      const fault = button.dataset.action;
+      sendCommand(fault === "RECOVER" ? {action: "RECOVER", worker} : {action: "FAULT", worker, fault});
+    });
 
     async function fetchSnapshot() {
       const res = await fetch("/api/snapshot");
@@ -448,16 +580,16 @@
       root.setAttribute("data-theme", root.getAttribute("data-theme") === "light" ? "dark" : "light");
     });
 
-    document.getElementById("register-form").addEventListener("submit", (ev) => {
+    document.getElementById("register-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      sendCommand({
+      const ok = await sendCommand({
         action: "REGISTER",
         worker: document.getElementById("new-name").value,
         pid: Number(document.getElementById("new-pid").value),
         priority: Number(document.getElementById("new-prio").value),
         timeout_ms: Number(document.getElementById("new-timeout").value),
       });
-      document.getElementById("new-name").value = "";
+      if (ok) document.getElementById("new-name").value = "";
     });
 
     fetchSnapshot();

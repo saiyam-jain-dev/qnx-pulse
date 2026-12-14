@@ -18,7 +18,7 @@ A worker shifts to `WARN` once 70% of its `timeout_ms` budget passes without a h
 
 ### Edge-Triggered Miss Counting
 
-Crossings into `EXPIRED` increment `missed_deadlines` once per outage window rather than on every subsequent watchdog tick. The detector re-arms only after a fresh heartbeat or an operator recovery command restores `HEALTHY`.
+Crossings into `EXPIRED` increment `missed_deadlines` once per outage window rather than on every subsequent watchdog tick. A recovery command clears the injection. Only an accepted heartbeat restores `HEALTHY` and increments the recovery counter after expiry. Resetting counters preserves the last heartbeat, active fault and state.
 
 ### Monotonic Timing and Multiplexed TCP Bridge
 
@@ -30,4 +30,4 @@ Using Python's standard library HTTP server, Server-Sent Events, and plain HTML/
 
 ## Test Scope
 
-The C suite checks registration, 70%/100% threshold transitions, single-count miss gating, fault suppression, JSON escaping, and counter resets. The live bash harness boots both binaries, sends real TCP beats, triggers a `DEADLOCK`, waits for expiry, and verifies recovery before running the host HTTP unit suite.
+The C suite checks registration, 70%/100% threshold transitions, single-count miss gating, fault suppression, JSON escaping, and counter resets. The live bash harness boots both binaries, sends real TCP beats, runs `STALL`, `DEADLOCK` and `CPU_STARVE` in sequence, waits for expiry and checks the next accepted heartbeat before running the host HTTP unit suite.

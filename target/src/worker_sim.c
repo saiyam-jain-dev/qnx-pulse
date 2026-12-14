@@ -64,8 +64,15 @@ static int send_cmd(int fd, int is_socket, const char *cmd) {
     }
     if (is_socket) {
         char resp[1024];
-        ssize_t r = recv(fd, resp, sizeof(resp) - 1, 0);
-        if (r <= 0) {
+        size_t used = 0;
+        while (used < sizeof(resp) - 1) {
+            ssize_t r = recv(fd, resp + used, sizeof(resp) - 1 - used, 0);
+            if (r <= 0) return -1;
+            used += (size_t)r;
+            if (resp[used - 1] == '\n') break;
+        }
+        resp[used] = '\0';
+        if (resp[used - 1] != '\n' || strncmp(resp, "{\"ok\":true,", 11) != 0) {
             return -1;
         }
     }
@@ -124,7 +131,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < count; i++) {
         char cmd[256];
         snprintf(cmd, sizeof(cmd), "REGISTER %s %d %u %llu\n",
-                 specs[i].name, self_pid + (int)i, specs[i].priority,
+                 specs[i].name, self_pid, specs[i].priority,
                  (unsigned long long)specs[i].timeout_ms);
         if (send_cmd(fd, is_socket, cmd) != 0) {
             fprintf(stderr, "worker_sim: failed registering %s\n", specs[i].name);

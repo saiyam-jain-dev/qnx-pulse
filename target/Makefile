@@ -2,6 +2,7 @@ ARCH ?= x86_64
 QCC ?= qcc
 HOST_CC ?= gcc
 CFLAGS_COMMON = -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
+QNX_CFLAGS = -Vgcc_nto$(ARCH) $(CFLAGS_COMMON) -D_QNX_SOURCE
 
 BUILD_DIR = build
 QNX_DIR = $(BUILD_DIR)/qnx-$(ARCH)
@@ -15,9 +16,9 @@ all: host-sim test
 
 target-qnx:
 	mkdir -p $(QNX_DIR)
-	$(QCC) -Vgcc_nto$(ARCH) $(CFLAGS_COMMON) -o $(QNX_DIR)/pulseguard_resmgr \
-		$(CORE_SRC) src/pulseguard_resmgr.c -lsocket -lpthread
-	$(QCC) -Vgcc_nto$(ARCH) $(CFLAGS_COMMON) -o $(QNX_DIR)/worker_sim \
+	$(QCC) $(QNX_CFLAGS) -o $(QNX_DIR)/pulseguard_resmgr \
+		$(CORE_SRC) src/pulseguard_resmgr.c -lsocket
+	$(QCC) $(QNX_CFLAGS) -o $(QNX_DIR)/worker_sim \
 		src/worker_sim.c -lsocket
 
 host-sim:

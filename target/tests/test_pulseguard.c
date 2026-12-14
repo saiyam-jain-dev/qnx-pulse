@@ -80,10 +80,31 @@ static void test_fault_injection_suppresses_heartbeat(void) {
 
     assert(pg_registry_recover_worker(&reg, "can_gateway", 6300) == 0);
     assert(pg_registry_get_worker(&reg, "can_gateway", &w) == 0);
-    assert(w.state == PG_STATE_HEALTHY);
+    assert(w.state == PG_STATE_EXPIRED);
     assert(w.injected_fault == PG_FAULT_NONE);
+    assert(w.recovery_count == 0);
+    assert(pg_registry_sweep(&reg, 7000) == 0);
+    assert(pg_registry_heartbeat(&reg, "can_gateway", 7100, "ok") == 0);
+    assert(pg_registry_get_worker(&reg, "can_gateway", &w) == 0);
+    assert(w.state == PG_STATE_HEALTHY);
     assert(w.recovery_count == 1);
 
+    pg_registry_destroy(&reg);
+}
+
+static void test_starvation_and_counter_reset(void) {
+    pg_registry_t reg;
+    pg_registry_init(&reg, 1000);
+    assert(pg_registry_register(&reg, "ctrl", 1, 20, 1000, 1000) == 0);
+    assert(pg_registry_heartbeat(&reg, "ctrl", 1000, NULL) == 0);
+    assert(pg_registry_inject_fault(&reg, "ctrl", PG_FAULT_CPU_STARVE, 1050) == 0);
+    assert(pg_registry_heartbeat(&reg, "ctrl", 1800, NULL) == 1);
+    assert(pg_registry_sweep(&reg, 2000) == 1);
+    pg_registry_reset_counters(&reg, 2100);
+    assert(pg_registry_heartbeat(&reg, "ctrl", 2200, NULL) == 1);
+    assert(pg_registry_sweep(&reg, 2300) == 0);
+    pg_summary_t s = pg_registry_get_summary(&reg, 2300);
+    assert(s.expired_workers == 1 && s.total_missed_deadlines == 0);
     pg_registry_destroy(&reg);
 }
 
@@ -94,6 +115,10 @@ static void test_bridge_commands_and_json_escaping(void) {
 
     assert(pg_bridge_handle_line(&reg, "PING", 1000, out, sizeof(out)) == 0);
     assert(strstr(out, "\"pong\":true") != NULL);
+    assert(pg_bridge_handle_line(&reg, "REGISTER bad\"name", 1000, out, sizeof(out)) == -1);
+    assert(pg_bridge_handle_line(&reg, "REGISTER extra 1 2 -1", 1000, out, sizeof(out)) == -1);
+    assert(pg_bridge_handle_line(&reg, "REGISTER a 2 3 4294967296", 1000, out, sizeof(out)) == -1);
+    assert(pg_bridge_handle_line(&reg, "REGISTER a\nRESET", 1000, out, sizeof(out)) == -1);
 
     assert(pg_bridge_handle_line(&reg, "REGISTER tele_tx 500 12 2000", 1100, out, sizeof(out)) == 0);
     assert(pg_bridge_handle_line(&reg, "BEAT tele_tx quote \"check\" \\ path", 1200, out, sizeof(out)) == 0);
@@ -120,6 +145,7 @@ int main(void) {
     test_warn_expire_and_recover();
     test_fault_injection_suppresses_heartbeat();
     test_bridge_commands_and_json_escaping();
-    printf("All QNX-Pulse C unit tests passed (4/4 suites).\n");
+    test_starvation_and_counter_reset();
+    printf("All QNX-Pulse C unit tests passed (5/5 suites).\n");
     return 0;
 }

@@ -2,6 +2,7 @@
 #define TELEMETRY_BRIDGE_H
 
 #include "pulseguard_core.h"
+#include <stdatomic.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,7 +11,8 @@ extern "C" {
 typedef struct {
     pg_registry_t *registry;
     uint16_t port;
-    volatile int running;
+    atomic_int running;
+    struct pg_client_slot *clients;
     int listen_fd;
     pthread_t thread;
 } pg_bridge_t;

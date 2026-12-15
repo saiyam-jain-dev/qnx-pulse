@@ -378,7 +378,9 @@
     const saveReport = document.getElementById("save-report");
     const sourceLabel = document.getElementById("capture-source");
 
+    let analysisVersion = 0;
     function clearReport(example) {
+      analysisVersion++;
       state.report = null;
       state.example = example;
       results.replaceChildren();
@@ -399,6 +401,7 @@
     document.getElementById("pidin-form").addEventListener("submit", async event => {
       event.preventDefault();
       clearReport(state.example);
+      const version = analysisVersion;
       const sample = capture.value;
       try {
         const res = await fetch("/api/pidin", {
@@ -406,7 +409,7 @@
           body: JSON.stringify({ capture: sample, example: state.example }),
         });
         const bundle = await res.json();
-        if (capture.value !== sample) return;
+        if (version !== analysisVersion) return;
         if (!res.ok) throw new Error(bundle.error || "Analysis failed.");
         state.report = bundle;
         const report = bundle.pidin;
@@ -418,6 +421,7 @@
           " thread rows matched by PID. One sample cannot confirm a deadlock.";
         results.append(summary);
         if (!report.threads.length) results.append("No matching PID. Check the target and capture time.");
+        const shownServers = new Set();
         for (const t of report.threads) {
           const row = document.createElement("div");
           row.className = "finding";
@@ -432,10 +436,21 @@
           const check = document.createElement("code");
           check.textContent = "$ " + t.check;
           row.append(label, workers, note, check);
+          if (t.peer_pid && !shownServers.has(t.peer_pid)) {
+            shownServers.add(t.peer_pid);
+            const server = document.createElement("p");
+            const peers = report.server_threads[t.peer_pid];
+            server.textContent = peers
+              ? "Server threads in this sample: " + peers.map(peer =>
+                  "TID " + peer.tid + " " + peer.state + (peer.blocked ? " " + peer.blocked : "")
+                ).join(", ")
+              : "This sample has no threads for the server PID.";
+            row.append(server);
+          }
           results.append(row);
         }
       } catch (err) {
-        results.textContent = err.message;
+        if (version === analysisVersion) results.textContent = err.message;
       }
     });
 

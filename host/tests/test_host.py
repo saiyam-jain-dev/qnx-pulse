@@ -65,6 +65,24 @@ class HostInspectorTests(unittest.TestCase):
         self.assertIsNone(second["peer_pid"])
         self.assertEqual(report["unmatched_pids"], [4103, 4104])
 
+    def test_report_shows_server_threads_even_without_a_registered_server(self) -> None:
+        snapshot = LocalSandboxEngine().get_status()
+        capture = "6200 2 READY\n4102 1 REPLY 6200\n6200 3 MUTEX 123-4 #1\n4101 1 SEND 9999"
+        report = analyze_threads(capture, snapshot)
+        self.assertEqual(len(report["threads"]), 2)
+        self.assertEqual(report["server_threads"]["6200"], [
+            {"tid": 2, "state": "READY", "blocked": None},
+            {"tid": 3, "state": "MUTEX", "blocked": "123-4 #1"},
+        ])
+        self.assertNotIn("9999", report["server_threads"])
+
+    def test_unrecognized_worker_state_cannot_report_healthy(self) -> None:
+        snapshot = LocalSandboxEngine().get_status()
+        snapshot["workers"][0]["state"] = "UNKNOWN"
+        diagnostics = analyze_snapshot(snapshot)
+        self.assertEqual(diagnostics["overall_status"], "warning")
+        self.assertEqual(diagnostics["findings"][0]["classification"], "UNKNOWN_STATE")
+
     def test_invalid_capture(self) -> None:
         snap = LocalSandboxEngine().get_status()
         for text in ("", "broken", "1 1 READY\n1 1 REPLY 2", "x" * 65537):

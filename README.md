@@ -12,7 +12,7 @@ Run the inspector with Python 3.10 or newer. It uses the standard library.
 python host/server.py --mode demo
 ```
 
-Open [the inspector](http://127.0.0.1:8765). Click **Deadlock** on `lidar_ingest`. After its 1,200 ms deadline, look for one miss while the other workers keep reporting. Click **Load example** and **Analyze threads**. The synthetic sample shows a thread waiting for PID 6200. **Save analysis** downloads that report with the watchdog snapshot taken at analysis time.
+Open [the inspector](http://127.0.0.1:8765). Click **Deadlock** on `lidar_ingest`. After its 1,200 ms deadline, look for one miss while the other workers keep reporting. Click **Load example** and **Analyze threads**. The sample shows a thread waiting for a reply from PID 6200. Server thread 2 is READY. That means it can run, but the sample cannot tell you which thread will reply. **Save analysis** downloads that report with the watchdog snapshot taken at analysis time.
 
 Click **Recover**. The counter moves when the next heartbeat arrives. **Export JSON** downloads the current snapshot separately. Both files stay on your machine.
 
@@ -26,7 +26,7 @@ Run `pidin -F '%a %b %J %B'` on the same QNX target during an incident. Paste th
 python host/pidin.py qnx-pulse-bundle.json threads.txt
 ```
 
-The [analyzer](host/pidin.py) joins the process and thread IDs to the registered workers. It preserves the blocked field, recognizes peer PIDs for `SEND` and `REPLY`, and suggests a follow-up check. Several workers can share one process. The report lists them together to avoid assigning blame to a particular thread. Compare repeated captures from the same run because a PID can be reused.
+The [analyzer](host/pidin.py) joins the process and thread IDs to the registered workers. For `SEND` and `REPLY`, the report lists threads for the server PID when they appear in the same capture. The JSON field `server_threads` groups those threads by PID, even if the server has no watchdog registration. Several workers can share one process. The report lists them together to avoid assigning blame to a particular thread. Compare repeated captures from the same run because a PID can be reused.
 
 ## Run the C service on Linux or WSL
 

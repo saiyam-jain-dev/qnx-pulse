@@ -25,6 +25,7 @@ def analyze_threads(capture: str, snapshot: dict[str, Any]) -> dict[str, Any]:
 
     threads = []
     seen = set()
+    by_pid: dict[int, list[dict[str, Any]]] = {}
     for line_no, line in enumerate(capture.splitlines(), 1):
         line = line.strip()
         if not line or line.lower().split() == ["pid", "tid", "state", "blocked"]:
@@ -37,6 +38,7 @@ def analyze_threads(capture: str, snapshot: dict[str, Any]) -> dict[str, Any]:
         if (pid, tid) in seen:
             raise ValueError(f"Repeated PID/TID on line {line_no}. Use a single capture.")
         seen.add((pid, tid))
+        by_pid.setdefault(pid, []).append({"tid": tid, "state": state, "blocked": blocked})
         if pid not in workers:
             continue
         check = f"pidin -p {pid} threads"
@@ -59,7 +61,10 @@ def analyze_threads(capture: str, snapshot: dict[str, Any]) -> dict[str, Any]:
         })
     if not seen:
         raise ValueError(f"No thread rows. Paste the output of {PIDIN_COMMAND}.")
+    # Store each server once even if many clients are waiting for it.
+    peers = {t["peer_pid"] for t in threads if t["peer_pid"] is not None}
     return {
+        "server_threads": {str(pid): rows for pid, rows in by_pid.items() if pid in peers},
         "platform": snapshot["platform"],
         "uptime_ms": snapshot["summary"]["uptime_ms"],
         "rows": len(seen),

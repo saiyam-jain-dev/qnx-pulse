@@ -101,6 +101,15 @@ def analyze_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "qnx_checks": [f"pidin -p {pid} threads"],
             })
 
+        elif state != "HEALTHY":
+            findings.append({
+                "worker": name,
+                "severity": "warning",
+                "classification": "UNKNOWN_STATE",
+                "summary": f"{name} reported an unrecognized state ({state}). Check the target snapshot.",
+                "qnx_checks": ["cat /dev/pulseguard"],
+            })
+
     overall_status = "healthy"
     if any(f["severity"] == "critical" for f in findings):
         overall_status = "degraded"
